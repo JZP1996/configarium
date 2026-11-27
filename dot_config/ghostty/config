@@ -13,7 +13,7 @@ theme = One Half Light
 
 # Appearance
 background-opacity = 0.95
-background-blur-radius = 25
+background-blur = 25
 macos-titlebar-style = transparent
 window-padding-y = 10,0
 window-padding-x = 10,0

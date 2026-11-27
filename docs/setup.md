@@ -8,7 +8,7 @@ chezmoi diff
 chezmoi apply
 ```
 
-Run the first apply interactively. If an existing Zsh or PowerShell profile initializes mise or Starship, Configarium offers to back it up and remove the duplicate initialization.
+Run the first apply interactively. Configarium offers to back up the profile and remove recognized standalone mise activation (including `--shims`), Starship initialization, and uv Python PATH assignments for that shell. Handle ambiguous initialization and invalid markers manually; a declined or non-interactive migration leaves the profile untouched.
 
 ## Development
 
@@ -19,11 +19,12 @@ git config core.hooksPath .githooks
 scripts/check-secrets.sh
 ```
 
-After changing profile initialization, run the platform test:
+After changing profile initialization or shell functions, run the relevant checks:
 
 ```sh
 # macOS/Linux
 scripts/test-profile-migrations.sh
+scripts/test-shell-functions.sh
 
 # Windows
 pwsh -NoProfile -File scripts/test-profile-migrations.ps1

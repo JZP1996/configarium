@@ -34,3 +34,87 @@ mise_update() {
   command mise upgrade --dry-run || return
   command mise upgrade --interactive
 }
+
+git_sync() {
+  if (( $# == 0 )); then
+    if ! command git rev-parse --git-dir >/dev/null 2>&1; then
+      print -u2 'error: not in a Git repository'
+      return 1
+    fi
+    if ! command git symbolic-ref -q HEAD >/dev/null; then
+      print -u2 'error: HEAD is detached'
+      return 1
+    fi
+    if ! command git rev-parse --verify --quiet '@{upstream}' >/dev/null 2>&1; then
+      print -u2 'error: current branch has no upstream; specify a remote and ref explicitly'
+      return 1
+    fi
+  fi
+  command git pull --prune "$@"
+}
+
+git_clean_branches() {
+  emulate -L zsh
+  local inside refs origin name head occupied answer
+  local -a names keep candidates eligible
+  local -i force=0 delete_status
+
+  inside=$(command git rev-parse --is-inside-work-tree 2>/dev/null) || inside=
+  if [[ $inside != true ]]; then
+    print -u2 'error: not in a Git working tree'
+    return 1
+  fi
+  for name in "$@"; do
+    case $name in
+      -y) force=1 ;;
+      -*|'') print -u2 -r -- "error: invalid keep branch: '$name'"; return 1 ;;
+      *) keep+=("$name") ;;
+    esac
+  done
+
+  refs=$(command git for-each-ref --sort=refname \
+    --format='%(refname:lstrip=2)%09%(HEAD)%09%(if)%(worktreepath)%(then)1%(else)0%(end)' refs/heads/) || return
+  if [[ -n $refs ]]; then
+    while IFS=$'\t' read -r name head occupied; do
+      names+=("$name")
+      if [[ $head != '*' && $occupied == 0 ]]; then
+        eligible+=("$name")
+      fi
+    done <<< "$refs"
+  fi
+
+  if (( ${#keep} )); then
+    for name in "${keep[@]}"; do
+      if (( ! ${names[(Ie)$name]} )); then
+        print -u2 -r -- "error: no such local branch: '$name'"
+        return 1
+      fi
+    done
+  else
+    keep=(main master)
+    if origin=$(command git symbolic-ref -q refs/remotes/origin/HEAD) &&
+      [[ $origin == refs/remotes/origin/* ]] && command git show-ref --verify --quiet "$origin"; then
+      keep+=("${origin#refs/remotes/origin/}")
+    fi
+  fi
+  for name in "${eligible[@]}"; do
+    (( ${keep[(Ie)$name]} )) || candidates+=("$name")
+  done
+  (( ${#candidates} )) || return 0
+
+  print -rl -- 'Local branches to delete (including unmerged branches):' "${candidates[@]}"
+  if (( ! force )); then
+    [[ -o interactive && -t 0 ]] || return 1
+    print -n 'Delete these branches? [y/N] '
+    IFS= read -r answer || return 1
+    [[ ${answer:l} == y || ${answer:l} == yes ]] || return 1
+  fi
+
+  for name in "${candidates[@]}"; do
+    command git branch -D -- "$name" || {
+      delete_status=$?
+      print -u2 -r -- "error: could not delete local branch '$name'"
+      return "$delete_status"
+    }
+  done
+}

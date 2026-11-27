@@ -3,11 +3,29 @@ if (( ${+CONFIGARIUM_ZSH_LOADED} )); then
 fi
 
 # PATH
+typeset _configarium_venv= _configarium_python= _configarium_brew= _configarium_init= _configarium_uv_bin=
+if [[ -n ${VIRTUAL_ENV:-} ]] && _configarium_python=$(whence -p python); then
+  _configarium_venv=$VIRTUAL_ENV/bin
+  if [[ ${_configarium_python:h:a} == "${_configarium_venv:a}" ]]; then
+    _configarium_venv=${_configarium_python:h}
+  else
+    _configarium_venv=
+  fi
+fi
+
 typeset -U path
-path=(
-  $HOME/.local/bin
-  $path
-)
+if [[ $OSTYPE == darwin* ]] && (( ! $+commands[brew] )); then
+  for _configarium_brew in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    if [[ -x $_configarium_brew ]]; then
+      if _configarium_init=$("$_configarium_brew" shellenv zsh); then
+        eval "$_configarium_init"
+        path=(${_configarium_venv:+"$_configarium_venv"} $path)
+      fi
+      break
+    fi
+  done
+fi
+path=(${_configarium_venv:+"$_configarium_venv"} $HOME/.local/bin $path)
 
 # Docker Completion
 [[ -d $HOME/.docker/completions ]] && fpath=($HOME/.docker/completions $fpath)
@@ -23,11 +41,7 @@ fi
 # Zsh Completion
 if (( ! $+functions[compdef] )); then
   autoload -Uz compinit
-  if [[ -n ${ZDOTDIR:-$HOME}/.zcompdump(#qN.mh+24) ]]; then
-    compinit
-  else
-    compinit -C
-  fi
+  compinit -i
 fi
 
 zstyle ':completion:*' menu select
@@ -49,14 +63,25 @@ done
   source $HOME/.zsh/zsh-autosuggestions/zsh-autosuggestions.zsh
 
 # MISE
-if (( $+commands[mise] )); then
-  eval "$(mise activate zsh)"
+if (( $+commands[mise] )) && _configarium_init=$(command mise activate zsh); then
+  eval "$_configarium_init"
 fi
 
-# Starship
-if (( $+commands[starship] )); then
-  eval "$(starship init zsh)"
+if [[ -n ${UV_PYTHON_BIN_DIR:-}${XDG_BIN_HOME:-}${XDG_DATA_HOME:-} ]]; then
+  if (( $+commands[uv] )); then
+    _configarium_uv_bin=$(command uv python dir --bin) || _configarium_uv_bin=
+  fi
+else
+  _configarium_uv_bin=$HOME/.local/bin
 fi
+[[ $_configarium_uv_bin == /* && -d $_configarium_uv_bin ]] || _configarium_uv_bin=
+path=(${_configarium_venv:+"$_configarium_venv"} ${_configarium_uv_bin:+"$_configarium_uv_bin"} $HOME/.local/bin $path)
+
+# Starship
+if (( $+commands[starship] )) && _configarium_init=$(command starship init zsh); then
+  eval "$_configarium_init"
+fi
+unset _configarium_venv _configarium_python _configarium_brew _configarium_init _configarium_uv_bin
 
 # Zsh Syntax Highlighting must be loaded last.
 [[ -f $HOME/.zsh/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]] &&

@@ -7,96 +7,123 @@ BEGIN_MARKER='# BEGIN CONFIGARIUM'
 END_MARKER='# END CONFIGARIUM'
 SRC_LINE='[[ -f ~/.zsh/.zshrc.common ]] && source ~/.zsh/.zshrc.common'
 
-[ -f "$ZSHRC" ] || touch "$ZSHRC"
+temporary_directory=$(mktemp -d)
+trap 'rm -rf "$temporary_directory"' EXIT
+trap 'exit 1' HUP INT TERM
+original="$temporary_directory/original"
+if [ -e "$ZSHRC" ]; then
+  awk '{ sub(/\r$/, ""); print }' "$ZSHRC" > "$original"
+  cr=$(awk 'NR == 1 && /\r$/ { printf "\r"; exit } NR == 1 { exit }' "$ZSHRC")
+else
+  : > "$original"
+  cr=''
+fi
 
-begin_count=$(awk -v marker="$BEGIN_MARKER" '{ sub(/\r$/, "") } $0 == marker { count++ } END { print count + 0 }' "$ZSHRC")
-end_count=$(awk -v marker="$END_MARKER" '{ sub(/\r$/, "") } $0 == marker { count++ } END { print count + 0 }' "$ZSHRC")
-marker_order_valid=$(awk -v begin_marker="$BEGIN_MARKER" -v end_marker="$END_MARKER" '
-  { sub(/\r$/, "") }
-  $0 == begin_marker {
-    if (state != 0) invalid = 1
-    state = 1
+if ! awk -v begin_marker="$BEGIN_MARKER" -v end_marker="$END_MARKER" -v source_line="$SRC_LINE" '
+  $0 == begin_marker { if (state != 0) exit 1; state = 1; print "B:" NR; next }
+  $0 == end_marker { if (state != 1) exit 1; state = 2; print "E:" NR; next }
+  state == 1 { next }
+  $0 == source_line { print "L:" NR; next }
+  {
+    line = $0
+    sub(/^[[:blank:]]+/, "", line)
+    sub(/[[:blank:]]+$/, "", line)
+    if (line ~ /^export[[:blank:]]+PATH="\$\([[:blank:]]*uv[[:blank:]]+python[[:blank:]]+dir[[:blank:]]+--bin[[:blank:]]*\):\$PATH"$/) {
+      print "C:" NR ":" $0
+    } else if (line ~ /^eval[[:blank:]]+/) {
+      sub(/^eval[[:blank:]]+/, "", line)
+      if (line ~ /^".*"$/) line = substr(line, 2, length(line) - 2)
+      if (line ~ /^\$\([[:blank:]]*mise[[:blank:]]+activate[[:blank:]]+(--shims[[:blank:]]+zsh|zsh([[:blank:]]+--shims)?)[[:blank:]]*\)$/ ||
+          line ~ /^\$\([[:blank:]]*starship[[:blank:]]+init[[:blank:]]+zsh[[:blank:]]*\)$/) print "C:" NR ":" $0
+    }
   }
-  $0 == end_marker {
-    if (state != 1) invalid = 1
-    state = 2
-  }
-  END { print (!invalid && state != 1) ? "true" : "false" }
-' "$ZSHRC")
-if [ "$begin_count" -ne "$end_count" ] || [ "$begin_count" -gt 1 ] ||
-  [ "$marker_order_valid" != true ]; then
+  END { if (state == 1) exit 1 }
+' "$original" > "$temporary_directory/records"; then
   printf 'error: invalid Configarium markers in %s\n' "$ZSHRC" >&2
   exit 1
 fi
 
-conflicts=$(awk '
-  {
-    line = $0
-    sub(/\r$/, "", line)
-  }
-  line ~ /^[[:space:]]*eval[[:space:]]+"?\$\(mise activate zsh\)"?[[:space:]]*$/ ||
-  line ~ /^[[:space:]]*eval[[:space:]]+"?\$\(starship init zsh\)"?[[:space:]]*$/ {
-    print NR ":" line
-  }
-' "$ZSHRC")
+starts_top_level() {
+  [ "$1" -eq 1 ] && return 0
+  command -v zsh >/dev/null 2>&1 || return 1
+  probe="$temporary_directory/probe.zsh"
+  head -n "$(( $1 - 1 ))" "$original" > "$probe" || return 1
+  if tail -n 1 "$probe" | grep -v '^[[:blank:]]*#' | grep -Eq '(^|[^\\])(\\\\)*\\$'; then
+    return 1
+  fi
+  zsh -f -n "$probe" >/dev/null 2>&1 || return 1
+  # Zsh accepts EOF inside a here-doc under -n. An unmatched ')' must be read as syntax.
+  printf ')\n' >> "$probe" || return 1
+  LC_ALL=C zsh -f -n "$probe" 2>&1 | grep -Fq ":$1: parse error near \`)'"
+}
 
-if [ -n "$conflicts" ]; then
-  printf '%s\n' \
-    'Configarium found existing shell initialization that would run twice:' \
-    "$conflicts"
+skip="$temporary_directory/skip"
+conflicts="$temporary_directory/conflicts"
+: > "$skip"
+: > "$conflicts"
+while IFS=: read -r kind line text; do
+  case "$kind" in
+    B|E)
+      if ! starts_top_level "$line"; then
+        printf 'error: invalid Configarium marker in %s at line %s\n' "$ZSHRC" "$line" >&2
+        exit 1
+      fi
+      if [ "$kind" = B ]; then
+        begin_line=$line
+      else
+        awk -v first="$begin_line" -v last="$line" 'BEGIN { for (i = first; i <= last; i++) print i }' >> "$skip"
+      fi
+      ;;
+    C)
+      if ! starts_top_level "$line"; then
+        printf 'error: handle the shell initialization in %s at line %s manually\n' "$ZSHRC" "$line" >&2
+        exit 1
+      fi
+      printf '%s:%s\n' "$line" "$text" >> "$conflicts"
+      printf '%s\n' "$line" >> "$skip"
+      ;;
+    L)
+      if starts_top_level "$line"; then printf '%s\n' "$line" >> "$skip"; fi
+      ;;
+  esac
+done < "$temporary_directory/records"
 
+if [ -s "$conflicts" ]; then
+  printf '%s\n' 'Configarium found existing shell initialization that would run twice:'
+  cat "$conflicts"
   if [ ! -t 0 ]; then
-    printf '%s\n' \
-      'error: run chezmoi apply interactively to migrate this configuration' >&2
+    printf '%s\n' 'error: run chezmoi apply interactively to migrate this configuration' >&2
     exit 1
   fi
-
   printf 'Back up %s and remove these lines? [y/N] ' "$ZSHRC"
-  IFS= read -r answer
+  if ! IFS= read -r answer; then answer=''; fi
   case "$answer" in
-    y|Y|yes|YES|Yes) ;;
-    *)
-      printf '%s\n' 'error: shell initialization migration was cancelled' >&2
-      exit 1
-      ;;
+    [yY]|[yY][eE][sS]) ;;
+    *) printf '%s\n' 'error: shell initialization migration was cancelled' >&2; exit 1 ;;
   esac
 
   backup="$ZSHRC.configarium-backup-$(date +%Y%m%d%H%M%S)"
-  cp -p "$ZSHRC" "$backup"
+  (umask 077; set -C; cat "$ZSHRC" > "$backup")
   printf 'Backed up %s to %s\n' "$ZSHRC" "$backup"
 fi
 
-temporary_file=$(mktemp)
-trap 'rm -f "$temporary_file"' EXIT HUP INT TERM
-awk -v begin_marker="$BEGIN_MARKER" -v end_marker="$END_MARKER" -v source_line="$SRC_LINE" '
+updated="$temporary_directory/updated"
+awk -v cr="$cr" -v begin_marker="$BEGIN_MARKER" -v end_marker="$END_MARKER" -v source_line="$SRC_LINE" '
+  FILENAME == ARGV[1] { skip[$1] = 1; next }
+  FNR in skip { next }
+  $0 == "" { blanks++; next }
   {
-    line = $0
-    sub(/\r$/, "", line)
+    while (blanks > 0) { printf "%s\n", cr; blanks-- }
+    printf "%s%s\n", $0, cr
+    content = 1
   }
-  line == begin_marker { managed = 1; next }
-  managed && line == end_marker { managed = 0; next }
-  managed { next }
-  line == source_line { next }
-  line ~ /^[[:space:]]*eval[[:space:]]+"?\$\(mise activate zsh\)"?[[:space:]]*$/ { next }
-  line ~ /^[[:space:]]*eval[[:space:]]+"?\$\(starship init zsh\)"?[[:space:]]*$/ { next }
-  { print line }
-' "$ZSHRC" > "$temporary_file"
-
-while [ -s "$temporary_file" ] && [ -z "$(tail -n 1 "$temporary_file")" ]; do
-  trimmed_file="$temporary_file.trimmed"
-  sed '$d' "$temporary_file" > "$trimmed_file"
-  mv "$trimmed_file" "$temporary_file"
-done
-
-if [ -s "$temporary_file" ]; then
-  printf '\n' >> "$temporary_file"
+  END {
+    if (content) printf "%s\n", cr
+    printf "%s%s\n%s%s\n%s%s\n", begin_marker, cr, source_line, cr, end_marker, cr
+  }
+' "$skip" "$original" > "$updated"
+if ! cmp -s "$updated" "$ZSHRC"; then
+  mkdir -p "$(dirname "$ZSHRC")"
+  cat "$updated" > "$ZSHRC"
 fi
-printf '%s\n%s\n%s\n' "$BEGIN_MARKER" "$SRC_LINE" "$END_MARKER" >> "$temporary_file"
-
-if ! cmp -s "$temporary_file" "$ZSHRC"; then
-  cat "$temporary_file" > "$ZSHRC"
-fi
-
-rm -f "$temporary_file"
-trap - EXIT HUP INT TERM
 {{ end -}}

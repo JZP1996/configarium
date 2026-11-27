@@ -22,29 +22,95 @@ if (Test-Path $managedProfile) {
 # END CONFIGARIUM
 '@
 
-New-Item -ItemType Directory -Path $profileDirectory -Force | Out-Null
-if (-not (Test-Path $profilePath)) {
-    New-Item -ItemType File -Path $profilePath -Force | Out-Null
+$originalContent = if (Test-Path -LiteralPath $profilePath) { [IO.File]::ReadAllText($profilePath) } else { '' }
+$tokens = $parseErrors = $null
+$profileAst = [System.Management.Automation.Language.Parser]::ParseInput($originalContent, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -gt 0) {
+    $errorLines = ($parseErrors.Extent.StartLineNumber | Sort-Object -Unique) -join ', '
+    throw "Cannot parse PowerShell profile '$profilePath' (line $errorLines)"
 }
-
-$originalContent = [string](Get-Content $profilePath -Raw)
-$lines = @($originalContent -replace "\r\n?", "`n" -split "`n")
-$beginCount = @($lines | Where-Object { $_ -eq $beginMarker }).Count
-$endCount = @($lines | Where-Object { $_ -eq $endMarker }).Count
-$beginIndex = [Array]::IndexOf($lines, $beginMarker)
-$endIndex = [Array]::IndexOf($lines, $endMarker)
-if ($beginCount -ne $endCount -or $beginCount -gt 1 -or
-    ($beginCount -eq 1 -and $beginIndex -gt $endIndex)) {
+$lines = $originalContent -split '\r\n|\n|\r'
+$newline = if ($originalContent -match '\r\n|\n|\r') { $Matches[0] } else { [Environment]::NewLine }
+$beginCount = @($lines | Where-Object { $_ -ceq $beginMarker }).Count
+$endCount = @($lines | Where-Object { $_ -ceq $endMarker }).Count
+$beginLine = [Array]::IndexOf($lines, $beginMarker) + 1
+$endLine = [Array]::IndexOf($lines, $endMarker) + 1
+if ($beginCount -ne $endCount -or $beginCount -gt 1 -or $beginLine -gt $endLine) {
     throw "Invalid Configarium markers in $profilePath"
 }
 
-$conflicts = for ($index = 0; $index -lt $lines.Count; $index++) {
-    $line = $lines[$index]
-    if ($line -match '^\s*mise activate pwsh\s*\|\s*Out-String\s*\|\s*Invoke-Expression\s*$' -or
-        $line -match '^\s*Invoke-Expression\s+\(&starship init powershell\)\s*$') {
-        "{0}:{1}" -f ($index + 1), $line
+$statements = $profileAst.EndBlock.Statements
+$skipLines = [Collections.Generic.HashSet[int]]::new()
+if ($beginLine) {
+    foreach ($line in $beginLine, $endLine) {
+        $marker = $tokens | Where-Object { $_.Kind -eq 'Comment' -and $_.Extent.StartLineNumber -eq $line }
+        $enclosing = @($profileAst.ParamBlock; $statements) |
+            Where-Object { $_ -and $_.Extent.StartLineNumber -le $line -and $_.Extent.EndLineNumber -ge $line }
+        if (-not $marker -or $enclosing) { throw "Invalid Configarium marker in '$profilePath' at line $line" }
+    }
+    foreach ($line in $beginLine..$endLine) { [void]$skipLines.Add($line) }
+}
+
+function Test-ExclusiveLines($extent) {
+    foreach ($token in $tokens) {
+        $other = $token.Extent
+        if ($other.StartLineNumber -gt $extent.EndLineNumber) { break }
+        if ($other.EndLineNumber -lt $extent.StartLineNumber -or $token.Kind -in 'NewLine', 'EndOfInput') { continue }
+        if ($other.StartOffset -lt $extent.StartOffset -or $other.EndOffset -gt $extent.EndOffset) { return $false }
+    }
+    return $true
+}
+
+$miseCommand = '(?:&\s*)?mise\s+activate\s+(?:--shims\s+pwsh|pwsh(?:\s+--shims)?)'
+$misePipeline = "^(?:\(\s*$miseCommand\s*\)|$miseCommand)\s*\|\s*Out-String\s*\|\s*Invoke-Expression\z"
+$starshipPipeline = '^(?:&\s*)?Invoke-Expression\s*\(\s*(?:&\s*)?starship\s+init\s+powershell\s*\)\z'
+$uvAssignment = '^\$env:Path\s*=\s*"\$\(\s*(?:&\s*)?uv\s+python\s+dir\s+--bin\s*\);\$env:Path"\z'
+$conflicts = @(foreach ($statement in $statements) {
+    $extent = $statement.Extent
+    if ($skipLines.Contains($extent.StartLineNumber)) { continue }
+    $text = $extent.Text
+    $isConflict = ($statement -is [System.Management.Automation.Language.PipelineAst] -and
+        ($text -match $misePipeline -or $text -match $starshipPipeline)) -or
+        ($statement -is [System.Management.Automation.Language.AssignmentStatementAst] -and $text -match $uvAssignment)
+    if ($isConflict) {
+        if (-not (Test-ExclusiveLines $extent)) {
+            throw "Handle the shell initialization in '$profilePath' at line $($extent.StartLineNumber) manually; its lines contain other content"
+        }
+        foreach ($line in $extent.StartLineNumber..$extent.EndLineNumber) { [void]$skipLines.Add($line) }
+        "{0}:{1}" -f $extent.StartLineNumber, $text
+    }
+})
+
+# Only remove the old loader if it is itself top-level.
+for ($index = 0; $index -lt $statements.Count; $index++) {
+    $extent = $statements[$index].Extent
+    $line = $extent.StartLineNumber
+    if ($skipLines.Contains($line)) { continue }
+    if ($lines[$line - 1] -ceq $legacySourceLine -and (Test-ExclusiveLines $extent)) {
+        [void]$skipLines.Add($line)
+    } elseif ($index + 1 -lt $statements.Count -and $line + $legacyBlock.Count - 1 -le $lines.Count -and
+        $statements[$index + 1].Extent.EndLineNumber -eq ($line + $legacyBlock.Count - 1) -and
+        [Linq.Enumerable]::SequenceEqual([string[]]$legacyBlock, [string[]]$lines[($line - 1)..($line + $legacyBlock.Count - 2)])) {
+        foreach ($legacyLine in $line..($line + $legacyBlock.Count - 1)) { [void]$skipLines.Add($legacyLine) }
     }
 }
+
+$profileLines = [System.Collections.Generic.List[string]]::new()
+for ($index = 0; $index -lt $lines.Count; $index++) {
+    if (-not $skipLines.Contains($index + 1)) { $profileLines.Add($lines[$index]) }
+}
+while ($profileLines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($profileLines[-1])) {
+    $profileLines.RemoveAt($profileLines.Count - 1)
+}
+$managedBlock = $managedBlock -replace '\r\n|\n|\r', $newline
+$profileContent = if ($profileLines.Count -eq 0) {
+    "$managedBlock$newline"
+} else {
+    "$($profileLines -join $newline)$newline$newline$managedBlock$newline"
+}
+if ([StringComparer]::Ordinal.Equals($profileContent, $originalContent)) { return }
+[void][System.Management.Automation.Language.Parser]::ParseInput($profileContent, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -gt 0) { throw "Cannot update '$profilePath' without changing its syntax; handle it manually" }
 
 if ($conflicts) {
     Write-Host "Configarium found existing shell initialization that would run twice:"
@@ -54,57 +120,16 @@ if ($conflicts) {
         throw "Run chezmoi apply interactively to migrate this configuration"
     }
 
-    $answer = Read-Host "Back up $profilePath and remove these lines? [y/N]"
-    if ($answer -notmatch '^(?i:y|yes)$') {
+    $answer = Read-Host "Back up $profilePath and remove these lines? [y/N]" -ErrorAction Stop
+    if (-not ([string]$answer -match '\A(y|yes)\z')) {
         throw "Shell initialization migration was cancelled"
     }
 
     $backupPath = "$profilePath.configarium-backup-$(Get-Date -Format yyyyMMddHHmmss)"
-    Copy-Item $profilePath $backupPath
+    [IO.File]::Copy($profilePath, $backupPath, $false)
     Write-Host "Backed up $profilePath to $backupPath"
 }
 
-$profileLines = [System.Collections.Generic.List[string]]::new()
-$managed = $false
-for ($index = 0; $index -lt $lines.Count; $index++) {
-    $line = $lines[$index]
-    if ($line -eq $beginMarker) {
-        $managed = $true
-        continue
-    }
-    if ($managed -and $line -eq $endMarker) {
-        $managed = $false
-        continue
-    }
-    if ($managed -or $line -eq $legacySourceLine) {
-        continue
-    }
-    if ($index + $legacyBlock.Count -le $lines.Count -and
-        [Linq.Enumerable]::SequenceEqual(
-            [string[]]$legacyBlock,
-            [string[]]$lines[$index..($index + $legacyBlock.Count - 1)]
-        )) {
-        $index += $legacyBlock.Count - 1
-        continue
-    }
-    if ($line -match '^\s*mise activate pwsh\s*\|\s*Out-String\s*\|\s*Invoke-Expression\s*$' -or
-        $line -match '^\s*Invoke-Expression\s+\(&starship init powershell\)\s*$') {
-        continue
-    }
-    $profileLines.Add($line)
-}
-
-while ($profileLines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($profileLines[-1])) {
-    $profileLines.RemoveAt($profileLines.Count - 1)
-}
-
-$profileContent = if ($profileLines.Count -eq 0) {
-    "$managedBlock`n"
-} else {
-    "$($profileLines -join "`n")`n`n$managedBlock`n"
-}
-
-if ($profileContent -ne $originalContent) {
-    Set-Content -Path $profilePath -Value $profileContent -NoNewline
-}
+[void][IO.Directory]::CreateDirectory($profileDirectory)
+[IO.File]::WriteAllText($profilePath, $profileContent)
 {{ end -}}

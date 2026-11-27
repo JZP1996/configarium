@@ -3,32 +3,45 @@ if ($global:ConfigariumProfileLoaded) {
     return
 }
 
-$pathEntries = [System.Collections.Generic.HashSet[string]]::new(
-    [System.StringComparer]::OrdinalIgnoreCase
-)
-
-foreach ($pathEntry in $env:Path -split [System.IO.Path]::PathSeparator) {
-    if (-not [string]::IsNullOrWhiteSpace($pathEntry)) {
-        [void]$pathEntries.Add($pathEntry)
+$pathSeparator = [IO.Path]::PathSeparator
+$pathComparer = [StringComparer]::OrdinalIgnoreCase
+$normalizePathDirectory = {
+    param([string]$Directory)
+    if (-not [IO.Path]::IsPathFullyQualified($Directory)) { return }
+    try { [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Directory)) }
+    catch { return }
+}
+$protectedVenv = if ($env:VIRTUAL_ENV) {
+    $venvScripts = & $normalizePathDirectory ([IO.Path]::Combine($env:VIRTUAL_ENV, 'Scripts'))
+    $initialPython = Get-Command python.exe -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+    if ($initialPython) {
+        $initialDirectory = & $normalizePathDirectory (Split-Path -LiteralPath $initialPython.Source)
+        if ($venvScripts -and $pathComparer.Equals($venvScripts, $initialDirectory)) { $initialDirectory }
     }
 }
 
-foreach ($pathScope in [System.EnvironmentVariableTarget]::User,
-    [System.EnvironmentVariableTarget]::Machine) {
-    $persistedPath = [Environment]::GetEnvironmentVariable("Path", $pathScope)
-    foreach ($pathEntry in $persistedPath -split [System.IO.Path]::PathSeparator) {
-        if (-not [string]::IsNullOrWhiteSpace($pathEntry) -and $pathEntries.Add($pathEntry)) {
-            $env:Path += [System.IO.Path]::PathSeparator + $pathEntry
+$pathEntries = [Collections.Generic.HashSet[string]]::new($pathComparer)
+$mergedPath = foreach ($pathScope in 'Process', 'User', 'Machine') {
+    foreach ($pathEntry in ([Environment]::GetEnvironmentVariable('Path', $pathScope) -split $pathSeparator)) {
+        if ([string]::IsNullOrWhiteSpace($pathEntry)) { continue }
+        $normalizedEntry = & $normalizePathDirectory $pathEntry
+        $pathKey = if ($normalizedEntry) { $normalizedEntry } else { $pathEntry }
+        if ($pathEntries.Add($pathKey)) {
+            $pathEntry
         }
     }
 }
+$env:Path = $mergedPath -join $pathSeparator
 
-$OneHalfLight = @{
-{{ range $name, $hex := $c }}{{ if ne $name "name" }}    {{ $name }} = {{ $hex | replace "#" "0x" }}
-{{ end }}{{ end }}}
+$interactive = -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected -and
+    (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) -and
+    (Get-Command Set-PSReadLineKeyHandler -ErrorAction SilentlyContinue)
+if ($interactive) {
+    $OneHalfLight = @{
+{{ range $name, $hex := $c }}{{ if ne $name "name" }}        {{ $name }} = {{ $hex | replace "#" "0x" }}
+{{ end }}{{ end }}    }
 
-if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
-    Set-PSReadLineOption -Colors @{
+    Set-PSReadLineOption -PredictionSource History -PredictionViewStyle InlineView -Colors @{
         ContinuationPrompt     = $PSStyle.Foreground.FromRgb($OneHalfLight.cyan)
         Emphasis               = $PSStyle.Foreground.FromRgb($OneHalfLight.red)
         Selection              = $PSStyle.Background.FromRgb($OneHalfLight.selection)
@@ -50,36 +63,79 @@ if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
         Type                   = $PSStyle.Foreground.FromRgb($OneHalfLight.red)
         Variable               = $PSStyle.Foreground.FromRgb($OneHalfLight.purple)
     }
+    Set-PSReadLineKeyHandler -Key UpArrow -Function HistorySearchBackward
+    Set-PSReadLineKeyHandler -Key DownArrow -Function HistorySearchForward
+
+    $PSStyle.Formatting.FormatAccent = $PSStyle.Foreground.FromRgb($OneHalfLight.cyan)
+    $PSStyle.Formatting.TableHeader = $PSStyle.Foreground.FromRgb($OneHalfLight.black)
+    $PSStyle.Formatting.ErrorAccent = $PSStyle.Foreground.FromRgb($OneHalfLight.blue)
+    $PSStyle.Formatting.Error = $PSStyle.Foreground.FromRgb($OneHalfLight.red)
+    $PSStyle.Formatting.Warning = $PSStyle.Foreground.FromRgb($OneHalfLight.yellow)
+    $PSStyle.Formatting.Verbose = $PSStyle.Foreground.FromRgb($OneHalfLight.purple)
+    $PSStyle.Formatting.Debug = $PSStyle.Foreground.FromRgb($OneHalfLight.brightBlack)
+    $PSStyle.Progress.Style = $PSStyle.Foreground.FromRgb($OneHalfLight.purple)
+
+    if ($PSStyle.Formatting.PSObject.Properties.Name -contains "CustomTableHeaderLabel") {
+        $PSStyle.Formatting.CustomTableHeaderLabel =
+            $PSStyle.Foreground.FromRgb($OneHalfLight.black)
+    }
+
+    $PSStyle.FileInfo.Directory = $PSStyle.Foreground.FromRgb($OneHalfLight.blue)
+    $PSStyle.FileInfo.SymbolicLink = $PSStyle.Foreground.FromRgb($OneHalfLight.cyan)
+    $PSStyle.FileInfo.Executable = $PSStyle.Foreground.FromRgb($OneHalfLight.purple)
+    foreach ($extension in ".ps1", ".ps1xml", ".psd1", ".psm1") {
+        $PSStyle.FileInfo.Extension[$extension] = $PSStyle.Foreground.FromRgb($OneHalfLight.cyan)
+    }
 }
 
-$PSStyle.Formatting.FormatAccent = $PSStyle.Foreground.FromRgb($OneHalfLight.cyan)
-$PSStyle.Formatting.TableHeader = $PSStyle.Foreground.FromRgb($OneHalfLight.black)
-$PSStyle.Formatting.ErrorAccent = $PSStyle.Foreground.FromRgb($OneHalfLight.blue)
-$PSStyle.Formatting.Error = $PSStyle.Foreground.FromRgb($OneHalfLight.red)
-$PSStyle.Formatting.Warning = $PSStyle.Foreground.FromRgb($OneHalfLight.yellow)
-$PSStyle.Formatting.Verbose = $PSStyle.Foreground.FromRgb($OneHalfLight.purple)
-$PSStyle.Formatting.Debug = $PSStyle.Foreground.FromRgb($OneHalfLight.brightBlack)
-$PSStyle.Progress.Style = $PSStyle.Foreground.FromRgb($OneHalfLight.purple)
-
-if ($PSStyle.Formatting.PSObject.Properties.Name -contains "CustomTableHeaderLabel") {
-    $PSStyle.Formatting.CustomTableHeaderLabel =
-        $PSStyle.Foreground.FromRgb($OneHalfLight.black)
+. (Join-Path $PSScriptRoot 'functions.ps1')
+$localProfile = Join-Path $HOME '.config' 'powershell' 'profile.local.d'
+if (Test-Path -LiteralPath $localProfile -PathType Container) {
+    foreach ($fragment in (Get-ChildItem -LiteralPath $localProfile -Filter '*.ps1' -File | Sort-Object Name)) {
+        . $fragment.FullName
+    }
 }
 
-$PSStyle.FileInfo.Directory = $PSStyle.Foreground.FromRgb($OneHalfLight.blue)
-$PSStyle.FileInfo.SymbolicLink = $PSStyle.Foreground.FromRgb($OneHalfLight.cyan)
-$PSStyle.FileInfo.Executable = $PSStyle.Foreground.FromRgb($OneHalfLight.purple)
-foreach ($extension in ".ps1", ".ps1xml", ".psd1", ".psm1") {
-    $PSStyle.FileInfo.Extension[$extension] = $PSStyle.Foreground.FromRgb($OneHalfLight.cyan)
-}
-
-$mise = Get-Command mise -ErrorAction SilentlyContinue
+$mise = Get-Command mise -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
 if ($mise) {
-    mise activate pwsh | Out-String | Invoke-Expression
+    $activation = & { $PSNativeCommandUseErrorActionPreference = $false; & $mise activate pwsh } | Out-String
+    if ($LASTEXITCODE -eq 0 -and $activation) { Invoke-Expression $activation }
 }
 
-if (Get-Command starship -ErrorAction SilentlyContinue) {
-    Invoke-Expression (&starship init powershell)
+$uvBin = if ($env:UV_PYTHON_BIN_DIR -or $env:XDG_BIN_HOME -or $env:XDG_DATA_HOME) {
+    $uv = Get-Command uv -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+    if ($uv) {
+        $result = & { $PSNativeCommandUseErrorActionPreference = $false; & $uv python dir --bin }
+        if ($LASTEXITCODE -eq 0 -and $result -is [string]) { $result }
+    }
+} else {
+    Join-Path $HOME '.local' 'bin'
+}
+$normalizedUv = if ($uvBin -and [IO.Path]::IsPathFullyQualified($uvBin) -and
+    (Test-Path -LiteralPath $uvBin -PathType Container)) { & $normalizePathDirectory $uvBin }
+$prioritizedPath = @(
+    if ($protectedVenv) { $protectedVenv }
+    if ($normalizedUv -and -not $pathComparer.Equals($normalizedUv, $protectedVenv)) { $normalizedUv }
+)
+$promoted = [Collections.Generic.HashSet[string]]::new([string[]]$prioritizedPath, $pathComparer)
+$pathEntries.Clear()
+$remainingPath = @(foreach ($pathEntry in ($env:Path -split $pathSeparator)) {
+    if ([string]::IsNullOrWhiteSpace($pathEntry)) { continue }
+    $normalizedEntry = & $normalizePathDirectory $pathEntry
+    if ($normalizedEntry -and $promoted.Contains($normalizedEntry)) { continue }
+    $pathKey = if ($normalizedEntry) { $normalizedEntry } else { $pathEntry }
+    if ($pathEntries.Add($pathKey)) {
+        $pathEntry
+    }
+})
+$env:Path = ($prioritizedPath + $remainingPath) -join $pathSeparator
+
+if ($interactive) {
+    $starship = Get-Command starship -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+    if ($starship) {
+        $starshipInit = & { $PSNativeCommandUseErrorActionPreference = $false; & $starship init powershell } | Out-String
+        if ($LASTEXITCODE -eq 0 -and $starshipInit) { Invoke-Expression $starshipInit }
+    }
 }
 
 $global:ConfigariumProfileLoaded = $true

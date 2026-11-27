@@ -27,8 +27,8 @@ $defaults = [ordered]@{
     colorScheme       = $schemeName
     cursorShape       = "bar"
     intenseTextStyle  = "bold"
-    opacity           = 85
-    useAcrylic        = $true
+    opacity           = 100
+    useAcrylic        = $false
     padding           = "10"
 }
 $scheme = [ordered]@{
@@ -60,79 +60,153 @@ $defaultFont = [ordered]@{
 }
 
 function Resolve-SettingsPath {
-    $paths = @()
-
-    $packages = Join-Path $env:LOCALAPPDATA "Packages"
-    if (Test-Path $packages) {
-        $paths += Get-ChildItem $packages -Directory -Filter "Microsoft.WindowsTerminal*" -ErrorAction SilentlyContinue |
-            ForEach-Object { Join-Path $_.FullName "LocalState\settings.json" }
+    $packages = Join-Path $env:LOCALAPPDATA 'Packages'
+    try {
+        if (Test-Path -LiteralPath $packages) {
+            Get-ChildItem -LiteralPath $packages -Directory -Filter 'Microsoft.WindowsTerminal*' | Sort-Object Name |
+                ForEach-Object { Join-Path $_.FullName 'LocalState' 'settings.json' }
+        }
+    } catch {
+        $script:failed = $true
+        Write-Error "Windows Terminal packages '$packages': $_" -ErrorAction Continue
     }
-
-    $paths += Join-Path $env:LOCALAPPDATA "Microsoft\Windows Terminal\settings.json"
-
-    $paths | Where-Object { Test-Path $_ } | Sort-Object -Unique
+    Join-Path $env:LOCALAPPDATA 'Microsoft' 'Windows Terminal' 'settings.json'
 }
 
-function Expand-Entries($value) {
-    foreach ($item in @($value)) {
-        if ($null -eq $item) { continue }
-        if ($item -is [System.Collections.IDictionary]) {
-            $item
+function ConvertTo-CanonicalValue($value) {
+    if ($value -is [Collections.IDictionary]) {
+        $keys = [string[]]@($value.Keys)
+        [Array]::Sort($keys, [StringComparer]::Ordinal)
+        $sorted = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+        foreach ($key in $keys) {
+            $sorted.Add($key, (ConvertTo-CanonicalValue $value[$key]))
         }
-        elseif ($item -isnot [string] -and $item -is [System.Collections.IEnumerable]) {
-            Expand-Entries $item
+        return $sorted
+    }
+    if ($value -is [array]) {
+        $items = @(foreach ($item in $value) { ConvertTo-CanonicalValue $item })
+        return ,$items
+    }
+    return ,$value
+}
+
+function ConvertTo-CanonicalJson($value) {
+    ConvertTo-Json -InputObject (ConvertTo-CanonicalValue $value) -Depth 100 -Compress -WarningAction Stop
+}
+
+function Read-Settings($path) {
+    $options = @{ AsHashtable = $true; NoEnumerate = $true }
+    if ($PSVersionTable.PSVersion -ge [version]'7.5') { $options.DateKind = 'String' }
+    $document = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) @options
+    if ($document -isnot [Collections.IDictionary]) { throw 'Expected a JSON settings object' }
+    $document
+}
+
+function Get-SettingsObject($parent, [string]$key) {
+    if (-not $parent.Contains($key)) { $parent[$key] = [ordered]@{} }
+    if ($parent[$key] -isnot [Collections.IDictionary]) { throw "Expected an object for '$key'" }
+    $parent[$key]
+}
+
+function Get-SettingsEntries($parent, [string]$key) {
+    if (-not $parent.Contains($key)) { return }
+    if ($parent[$key] -isnot [array]) { throw "Expected an array for '$key'" }
+    foreach ($entry in $parent[$key]) {
+        if ($entry -isnot [Collections.IDictionary]) { throw "Expected objects in '$key'" }
+        $entry
+    }
+}
+
+function Set-ManagedProperties($target, $managed) {
+    foreach ($key in $managed.Keys) {
+        if ($managed[$key] -is [Collections.IDictionary] -and $target[$key] -is [Collections.IDictionary]) {
+            Set-ManagedProperties $target[$key] $managed[$key]
+        } else {
+            $target[$key] = $managed[$key]
         }
     }
 }
 
 function Merge-Entry($list, $entry) {
-    $kept = @(Expand-Entries $list | Where-Object { $_["name"] -ne $entry["name"] })
-    $kept + @($entry)
+    $found = $false
+    foreach ($item in $list) {
+        if ($item['name'] -ieq $entry['name']) {
+            if ($found) { continue }
+            Set-ManagedProperties $item $entry
+            $found = $true
+        }
+        $item
+    }
+    if (-not $found) { $entry }
 }
 
-$targets = @(Resolve-SettingsPath)
-
-if ($targets.Count -eq 0) {
-    Write-Host "Windows Terminal settings.json not found; nothing to configure."
-    exit 0
+function Test-LegacyTheme($theme) {
+    if ($theme['name'] -ine $legacyThemeName) { return $false }
+    $comparable = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+    foreach ($key in $theme.Keys) {
+        if ($key -cne 'name') { $comparable.Add($key, $theme[$key]) }
+    }
+    [StringComparer]::Ordinal.Equals((ConvertTo-CanonicalJson $comparable), $legacyThemeJson)
 }
 
-foreach ($path in $targets) {
-    $settings = Get-Content $path -Raw | ConvertFrom-Json -AsHashtable
-    if (-not $settings) { $settings = [ordered]@{} }
+$legacyTheme = [ordered]@{}
+foreach ($key in $tabTheme.Keys) {
+    if ($key -cne 'name') { $legacyTheme[$key] = $tabTheme[$key] }
+}
+$legacyThemeJson = ConvertTo-CanonicalJson $legacyTheme
 
-    $before = $settings | ConvertTo-Json -Depth 100 -Compress
+$failed = $false
+foreach ($path in (Resolve-SettingsPath)) {
+    $temporaryPath = $null
+    try {
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        $settings = Read-Settings $path
+        $before = ConvertTo-CanonicalJson $settings
 
-    $settings["schemes"] = @(Merge-Entry $settings["schemes"] $scheme)
-    $settings["schemes"] = @($settings["schemes"] | Where-Object { $_["name"] -ne $legacySchemeName })
-    $settings["themes"] = @(Merge-Entry $settings["themes"] $tabTheme)
-    $settings["themes"] = @($settings["themes"] | Where-Object { $_["name"] -ne $legacyThemeName })
-    $settings["theme"] = $name
+        $schemes = @(Get-SettingsEntries $settings 'schemes' | Where-Object { $_['name'] -ine $legacySchemeName })
+        $themes = @(Get-SettingsEntries $settings 'themes' | Where-Object { -not (Test-LegacyTheme $_) })
+        $settings['schemes'] = @(Merge-Entry $schemes $scheme)
+        $settings['themes'] = @(Merge-Entry $themes $tabTheme)
+        $settings['theme'] = $name
 
-    if (-not $settings["profiles"]) { $settings["profiles"] = [ordered]@{} }
-    if (-not $settings["profiles"]["defaults"]) { $settings["profiles"]["defaults"] = [ordered]@{} }
+        $profiles = Get-SettingsObject $settings 'profiles'
+        $profileDefaults = Get-SettingsObject $profiles 'defaults'
+        $font = Get-SettingsObject $profileDefaults 'font'
+        Set-ManagedProperties $profileDefaults $defaults
+        Set-ManagedProperties $font $defaultFont
 
-    foreach ($profile in @(Expand-Entries $settings["profiles"]["list"])) {
-        if ($profile["colorScheme"] -eq $legacySchemeName) {
-            $profile["colorScheme"] = $schemeName
+        foreach ($profile in (Get-SettingsEntries $profiles 'list')) {
+            $colorScheme = $profile['colorScheme']
+            if ($colorScheme -is [Collections.IDictionary]) {
+                foreach ($appearance in 'light', 'dark') {
+                    if ($colorScheme[$appearance] -ieq $legacySchemeName) { $colorScheme[$appearance] = $schemeName }
+                }
+            } elseif ($colorScheme -is [string] -and $colorScheme -ieq $legacySchemeName) {
+                $profile['colorScheme'] = $schemeName
+            }
+        }
+
+        $after = ConvertTo-CanonicalJson $settings
+        if ([StringComparer]::Ordinal.Equals($before, $after)) { continue }
+
+        $temporaryPath = Join-Path (Split-Path -LiteralPath $path) ([IO.Path]::GetRandomFileName())
+        $json = ConvertTo-Json -InputObject $settings -Depth 100 -WarningAction Stop
+        [IO.File]::WriteAllText($temporaryPath, $json + [Environment]::NewLine)
+        if (-not [StringComparer]::Ordinal.Equals((ConvertTo-CanonicalJson (Read-Settings $temporaryPath)), $after)) {
+            throw 'Temporary settings failed validation'
+        }
+
+        $backupPath = "$path.configarium-backup"
+        [IO.File]::Replace($temporaryPath, $path, $backupPath)
+        Write-Host "Updated $path"
+    } catch {
+        $failed = $true
+        Write-Error "Windows Terminal settings '$path': $_" -ErrorAction Continue
+    } finally {
+        if ($temporaryPath -and [IO.File]::Exists($temporaryPath)) {
+            Remove-Item -LiteralPath $temporaryPath -ErrorAction SilentlyContinue
         }
     }
-
-    foreach ($key in $defaults.Keys) {
-        $settings["profiles"]["defaults"][$key] = $defaults[$key]
-    }
-    if (-not $settings["profiles"]["defaults"]["font"]) {
-        $settings["profiles"]["defaults"]["font"] = [ordered]@{}
-    }
-    foreach ($key in $defaultFont.Keys) {
-        $settings["profiles"]["defaults"]["font"][$key] = $defaultFont[$key]
-    }
-
-    $after = $settings | ConvertTo-Json -Depth 100 -Compress
-
-    if ($before -ne $after) {
-        $settings | ConvertTo-Json -Depth 100 | Set-Content $path -Encoding utf8
-        Write-Host "Updated $path"
-    }
 }
+if ($failed) { exit 1 }
 {{ end -}}

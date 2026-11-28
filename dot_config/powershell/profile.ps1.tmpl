@@ -133,6 +133,7 @@ $env:Path = ($prioritizedPath + $remainingPath) -join $pathSeparator
 if ($interactive) {
     $starship = Get-Command starship -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
     if ($starship) {
+        if (-not $env:STARSHIP_LOG) { $env:STARSHIP_LOG = 'error' }
         $starshipInit = & { $PSNativeCommandUseErrorActionPreference = $false; & $starship init powershell } | Out-String
         if ($LASTEXITCODE -eq 0 -and $starshipInit) { Invoke-Expression $starshipInit }
     }

@@ -79,6 +79,8 @@ path=(${_configarium_venv:+"$_configarium_venv"} ${_configarium_uv_bin:+"$_confi
 
 # Starship
 if (( $+commands[starship] )) && _configarium_init=$(command starship init zsh); then
+  : ${STARSHIP_LOG:=error}
+  export STARSHIP_LOG
   eval "$_configarium_init"
 fi
 unset _configarium_venv _configarium_python _configarium_brew _configarium_init _configarium_uv_bin
